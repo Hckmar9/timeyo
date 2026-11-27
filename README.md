@@ -8,7 +8,7 @@ The Global Time Zone Dashboard is a Streamlit based web application that display
 
 - Accurate local time display accounting for daylight saving time and regional time policies
 - Interactive world map showing selected locations and their current time
-- Ability to add custom locations using country, state, and city information
+- Add any city by searching for it and picking the right match
 - For now, uses a json to storage added locations - I'll improve it in a future
 
 ## 🚀 Installation
@@ -39,18 +39,17 @@ The Global Time Zone Dashboard is a Streamlit based web application that display
 
 3. Use the sidebar to select locations and customize the dashboard.
 
-4. Add custom locations using the "Add Custom Location" expander in the sidebar.
+4. Add new cities from the "➕ Add location" section in the sidebar: search, pick a match, and add it.
 
 ## 🛠️ Dependencies
 
 - streamlit
 - pandas
-- pytz
-- plotly
 - folium
 - streamlit-folium
 - geopy
 - timezonefinder
+- tzdata
 
 ## 🤝 Contributing
 

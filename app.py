@@ -1,214 +1,345 @@
-import streamlit as st
-import pandas as pd
-import datetime
-import pytz
-import plotly.express as px
-import folium
-from streamlit_folium import folium_static
-from geopy.geocoders import Nominatim
-from timezonefinder import TimezoneFinder
-import os
+import datetime as dt
+import html
 import json
+from dataclasses import dataclass
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
-st.set_page_config(
-    page_title="Global Time Zone Dashboard",
-    page_icon="🌍",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
+import folium
+import pandas as pd
+import streamlit as st
+from geopy.exc import GeopyError
+from geopy.geocoders import Nominatim
+from streamlit_folium import st_folium
+from timezonefinder import TimezoneFinder
 
-LOCATIONS_FILE = "saved_locations.json"
+LOCATIONS_FILE = Path(__file__).with_name("saved_locations.json")
+USER_AGENT = "timeyo/1.0 (https://github.com/Hckmar9/timeyo)"
+TIME_FORMAT = "%H:%M:%S"
+DATE_FORMAT = "%Y-%m-%d"
+CARDS_PER_ROW = 4
+SETTLEMENT_KEYS = ("city", "town", "village", "municipality", "hamlet")
 
-def load_saved_locations():
-    if os.path.exists(LOCATIONS_FILE):
-        try:
-            with open(LOCATIONS_FILE, "r") as file:
-                return json.load(file)
-        except Exception as e:
-            st.sidebar.error(f"Error loading saved locations: {e}")
-    return {
-        "Mexico City (Mexico)": {"country": "Mexico", "state": "Mexico City", "latitude": 19.4326, "longitude": -99.1332},
-        "Cancun (Mexico)": {"country": "Mexico", "state": "Quintana Roo", "latitude": 21.1619, "longitude": -86.8515},
-        "Hermosillo (Mexico)": {"country": "Mexico", "state": "Sonora", "latitude": 29.0729, "longitude": -110.9559},
-        "Tijuana (Mexico)": {"country": "Mexico", "state": "Baja California", "latitude": 32.5149, "longitude": -117.0382},
-        "New York (USA)": {"country": "United States", "state": "New York", "latitude": 40.7128, "longitude": -74.0060},
-        "Los Angeles (USA)": {"country": "United States", "state": "California", "latitude": 34.0522, "longitude": -118.2437},
-        "Tokyo (Japan)": {"country": "Japan", "state": "Tokyo", "latitude": 35.6762, "longitude": 139.6503},
-        "London (UK)": {"country": "United Kingdom", "state": "England", "latitude": 51.5074, "longitude": -0.1278},
-    }
+DEFAULT_LOCATIONS = {
+    "Mexico City (Mexico)": {"country": "Mexico", "state": "Mexico City", "latitude": 19.4326, "longitude": -99.1332},
+    "Cancun (Mexico)": {"country": "Mexico", "state": "Quintana Roo", "latitude": 21.1619, "longitude": -86.8515},
+    "Hermosillo (Mexico)": {"country": "Mexico", "state": "Sonora", "latitude": 29.0729, "longitude": -110.9559},
+    "Tijuana (Mexico)": {"country": "Mexico", "state": "Baja California", "latitude": 32.5149, "longitude": -117.0382},
+    "New York (USA)": {"country": "United States", "state": "New York", "latitude": 40.7128, "longitude": -74.0060},
+    "Los Angeles (USA)": {"country": "United States", "state": "California", "latitude": 34.0522, "longitude": -118.2437},
+    "Tokyo (Japan)": {"country": "Japan", "state": "Tokyo", "latitude": 35.6762, "longitude": 139.6503},
+    "London (UK)": {"country": "United Kingdom", "state": "England", "latitude": 51.5074, "longitude": -0.1278},
+}
+DEFAULT_SELECTION = ["Mexico City (Mexico)", "Tijuana (Mexico)"]
 
-def save_locations(locations):
-    try:
-        with open(LOCATIONS_FILE, "w") as file:
-            json.dump(locations, file)
-        return True
-    except Exception as e:
-        st.sidebar.error(f"Error saving locations: {e}")
-        return False
 
-st.title("🌍 Global Time Zone Dashboard")
-st.markdown("""
-This dashboard shows the current local time across different regions, accounting for daylight saving time
-and regional time policies. Perfect for international coordination and travel planning.
-""")
+@dataclass(frozen=True)
+class TimeInfo:
+    timezone: str
+    local_time: dt.datetime
 
-if 'predefined_locations' not in st.session_state:
-    st.session_state.predefined_locations = load_saved_locations()
+    @property
+    def dst_offset(self) -> dt.timedelta:
+        return self.local_time.dst() or dt.timedelta(0)
 
-if 'selected_locations' not in st.session_state:
-    st.session_state.selected_locations = ["Mexico City (Mexico)", "Tijuana (Mexico)"]
+    @property
+    def is_dst(self) -> bool:
+        return self.dst_offset != dt.timedelta(0)
 
-st.sidebar.header("Settings")
+    @property
+    def utc_offset(self) -> dt.timedelta:
+        return self.local_time.utcoffset() or dt.timedelta(0)
 
-with st.sidebar.expander("Add Custom Location"):
-    custom_country = st.text_input("Country")
-    custom_state = st.text_input("State/Province/Region")
-    custom_city = st.text_input("City")
+    @property
+    def standard_time(self) -> dt.datetime:
+        return self.local_time - self.dst_offset
 
-    if st.button("Add Location"):
-        if custom_country and custom_city:
-            geolocator = Nominatim(user_agent="timezone_dashboard")
+    @property
+    def is_daytime(self) -> bool:
+        return 6 <= self.local_time.hour < 18
 
-            if custom_state:
-                location_str = f"{custom_city}, {custom_state}, {custom_country}"
-            else:
-                location_str = f"{custom_city}, {custom_country}"
 
-            try:
-                location = geolocator.geocode(location_str)
+Row = tuple[str, dict, TimeInfo]
 
-                if not location and custom_state:
-                    location_str = f"{custom_city}, {custom_country}"
-                    location = geolocator.geocode(location_str)
 
-                if location:
-                    new_location = {
-                        "country": custom_country,
-                        "state": custom_state if custom_state else "",
-                        "latitude": location.latitude,
-                        "longitude": location.longitude
-                    }
+@st.cache_resource
+def get_timezone_finder() -> TimezoneFinder:
+    return TimezoneFinder()
 
-                    location_key = f"{custom_city} ({custom_country})"
 
-                    st.session_state.predefined_locations[location_key] = new_location
+@st.cache_resource
+def get_geocoder() -> Nominatim:
+    return Nominatim(user_agent=USER_AGENT, timeout=10)
 
-                    save_locations(st.session_state.predefined_locations)
 
-                    st.sidebar.success(f"Added {custom_city}. It is now available to select and has been saved.")
-                else:
-                    st.sidebar.error(f"Location not found: {location_str}")
-            except Exception as e:
-                st.sidebar.error(f"Error: {e}")
+@st.cache_data
+def timezone_at(latitude: float, longitude: float) -> str | None:
+    return get_timezone_finder().timezone_at(lat=latitude, lng=longitude)
 
-st.session_state.selected_locations = [loc for loc in st.session_state.selected_locations
-                                       if loc in st.session_state.predefined_locations]
 
-selected_locations = st.sidebar.multiselect(
-    "Select locations to display",
-    options=list(st.session_state.predefined_locations.keys()),
-    default=st.session_state.selected_locations
-)
+def location_timezone(name: str) -> str | None:
+    location = st.session_state.locations[name]
+    return timezone_at(location["latitude"], location["longitude"])
 
-st.session_state.selected_locations = selected_locations
 
-def get_timezone(lat, lng):
-    tf = TimezoneFinder()
-    return tf.timezone_at(lng=lng, lat=lat)
-
-def get_time_info(location_data):
-    timezone_str = get_timezone(location_data["latitude"], location_data["longitude"])
-    if not timezone_str:
+def get_time_info(location: dict, now_utc: dt.datetime) -> TimeInfo | None:
+    timezone = timezone_at(location["latitude"], location["longitude"])
+    if not timezone:
         return None
+    return TimeInfo(timezone=timezone, local_time=now_utc.astimezone(ZoneInfo(timezone)))
 
-    timezone = pytz.timezone(timezone_str)
-    now_utc = datetime.datetime.now(pytz.UTC)
-    local_time = now_utc.astimezone(timezone)
 
-    standard_offset = timezone._transition_info[0][0]
-    standard_time = now_utc.replace(tzinfo=pytz.UTC) + standard_offset
+def format_offset(offset: dt.timedelta) -> str:
+    total_minutes = int(offset.total_seconds() // 60)
+    sign = "+" if total_minutes >= 0 else "-"
+    hours, minutes = divmod(abs(total_minutes), 60)
+    return f"UTC{sign}{hours:02d}:{minutes:02d}"
 
-    is_dst = local_time.dst() != datetime.timedelta(0)
 
-    return {
-        "timezone": timezone_str,
-        "local_time": local_time,
-        "standard_time": standard_time,
-        "is_dst": is_dst,
-        "dst_offset": local_time.dst(),
-        "utc_offset": local_time.utcoffset(),
-        "standard_offset": standard_offset
-    }
+def load_locations() -> dict[str, dict]:
+    if LOCATIONS_FILE.exists():
+        try:
+            return json.loads(LOCATIONS_FILE.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            st.sidebar.error(f"Error loading saved locations: {e}")
+    return dict(DEFAULT_LOCATIONS)
 
-st.header("Current Local Times")
 
-time_data = []
-for location_name in selected_locations:
-    location_data = st.session_state.predefined_locations[location_name]
-    time_info = get_time_info(location_data)
+def save_locations(locations: dict[str, dict]) -> None:
+    try:
+        LOCATIONS_FILE.write_text(json.dumps(locations, indent=2, ensure_ascii=False), encoding="utf-8")
+    except OSError as e:
+        st.sidebar.error(f"Error saving locations: {e}")
 
-    if time_info:
-        display_name = location_name.split(" (")[0]
 
-        time_data.append({
-            "Location": display_name,
-            "Country/Region": f"{location_data['state']}, {location_data['country']}",
-            "Local Time": time_info["local_time"].strftime("%H:%M:%S"),
-            "TZ Type": time_info["local_time"].tzname(),
-            "Time Zone": time_info["timezone"],
-            "Date": time_info["local_time"].strftime("%Y-%m-%d"),
-            "DST Active": "Yes" if time_info["is_dst"] else "No",
-            "UTC Offset": str(time_info["utc_offset"]),
-            "Standard Time": time_info["standard_time"].strftime("%H:%M:%S")
-        })
+@st.cache_data(ttl=3600, show_spinner="Searching…")
+def search_places(query: str) -> dict[str, dict]:
+    results = get_geocoder().geocode(
+        query, exactly_one=False, limit=5, addressdetails=True, language="en", featuretype="settlement"
+    )
+    places = {}
+    for result in results or []:
+        address = result.raw.get("address", {})
+        city = next((address[key] for key in SETTLEMENT_KEYS if key in address), result.raw.get("name", query))
+        place = {
+            "city": city,
+            "state": address.get("state", ""),
+            "country": address.get("country", ""),
+            "latitude": result.latitude,
+            "longitude": result.longitude,
+        }
+        places.setdefault(place_label(place), place)
+    return places
 
-if time_data:
-    time_df = pd.DataFrame(time_data)
-    # Place Time Zone and TZ Type next to Local Time in the table
-    ordered_cols = ["Location", "Country/Region", "Local Time", "TZ Type", "Time Zone", "Date", "DST Active", "UTC Offset", "Standard Time"]
-    time_df = time_df[ordered_cols]
-    st.dataframe(time_df, hide_index=True)
-else:
-    st.info("Please select locations to display their time information.")
 
-st.header("World Map View")
+def place_label(place: dict) -> str:
+    return ", ".join(filter(None, (place["city"], place["state"], place["country"])))
 
-m = folium.Map(location=[20, 0], zoom_start=2, tiles="CartoDB positron")
 
-for location_name in selected_locations:
-    location_data = st.session_state.predefined_locations[location_name]
-    time_info = get_time_info(location_data)
+def init_state() -> None:
+    if "locations" not in st.session_state:
+        st.session_state.locations = load_locations()
+    if "selected_locations" not in st.session_state:
+        st.session_state.selected_locations = DEFAULT_SELECTION
+    st.session_state.selected_locations = [
+        name for name in st.session_state.selected_locations if name in st.session_state.locations
+    ]
 
-    if time_info:
-        popup_text = f"""
-        <b>{location_name}</b><br>
-        Local time: {time_info['local_time'].strftime('%H:%M:%S')}<br>
-        Date: {time_info['local_time'].strftime('%Y-%m-%d')}<br>
-        Time Zone: {time_info['timezone']}<br>
-        DST Active: {"Yes" if time_info['is_dst'] else "No"}<br>
-        UTC Offset: {str(time_info['utc_offset'])}<br>
-        Standard Time: {time_info['standard_time'].strftime('%H:%M:%S')}
-        """
 
-        hour = time_info['local_time'].hour
-        if 6 <= hour < 18:
-            marker_color = "blue"
-        else:
-            marker_color = "darkblue"
+def add_place(place: dict) -> None:
+    name = f"{place['city']} ({place['country']})"
+    existing = st.session_state.locations.get(name)
+    if existing and existing["state"] != place["state"]:
+        name = f"{place['city']}, {place['state']} ({place['country']})"
+    st.session_state.locations[name] = {key: place[key] for key in ("country", "state", "latitude", "longitude")}
+    save_locations(st.session_state.locations)
+    if name not in st.session_state.selected_locations:
+        st.session_state.selected_locations = [*st.session_state.selected_locations, name]
+    st.session_state.place_query = ""
+    st.toast(f"Added {place['city']} to your dashboard.", icon="📍")
 
+
+def render_add_location() -> None:
+    with st.sidebar.expander("➕ Add location"):
+        query = st.text_input("Search for a city", placeholder="e.g. Montreal", key="place_query").strip()
+        if not query:
+            return
+
+        try:
+            places = search_places(query)
+        except GeopyError as e:
+            st.error(f"Search service error: {e}")
+            return
+
+        if not places:
+            st.warning(f"No places found for “{query}”.")
+            return
+
+        label = st.selectbox("Pick a match", list(places))
+        st.button("Add to dashboard", on_click=add_place, args=(places[label],), type="primary", use_container_width=True)
+
+
+def build_rows(selected: list[str], now_utc: dt.datetime) -> list[Row]:
+    rows = []
+    for name in selected:
+        location = st.session_state.locations[name]
+        if info := get_time_info(location, now_utc):
+            rows.append((name, location, info))
+    return rows
+
+
+def short_name(name: str) -> str:
+    return name.split(" (")[0]
+
+
+def format_relative(offset: dt.timedelta) -> str:
+    total_minutes = int(offset.total_seconds() // 60)
+    if total_minutes == 0:
+        return "Same time"
+    sign = "+" if total_minutes > 0 else "-"
+    hours, minutes = divmod(abs(total_minutes), 60)
+    return f"{sign}{hours}h {minutes}m" if minutes else f"{sign}{hours}h"
+
+
+def describe_period(local_time: dt.datetime) -> str:
+    if 9 <= local_time.hour < 18:
+        return "🟢 Business hours"
+    if 6 <= local_time.hour < 22:
+        return "🟡 Off hours"
+    return "🌙 Night"
+
+
+def render_planner(reference_timezone: str | None) -> dt.datetime | None:
+    with st.expander("🗓️ Plan a time"):
+        st.caption("Pick a date and time in the reference location to see it everywhere else.")
+        enabled = st.toggle("Use a custom time", disabled=reference_timezone is None)
+        planned_date = st.date_input("Date", disabled=not enabled)
+        planned_time = st.time_input("Time", value=dt.time(9, 0), step=900, disabled=not enabled)
+
+    if not (enabled and reference_timezone):
+        return None
+    return dt.datetime.combine(planned_date, planned_time, tzinfo=ZoneInfo(reference_timezone)).astimezone(dt.UTC)
+
+
+def render_cards(rows: list[Row], reference: str | None, time_format: str) -> None:
+    reference_info = next((info for name, _, info in rows if name == reference), None)
+
+    for start in range(0, len(rows), CARDS_PER_ROW):
+        columns = st.columns(CARDS_PER_ROW)
+        for column, (name, location, info) in zip(columns, rows[start : start + CARDS_PER_ROW]):
+            if name == reference or reference_info is None:
+                delta = None
+            else:
+                delta = f"{format_relative(info.utc_offset - reference_info.utc_offset)} vs {short_name(reference)}"
+            with column.container(border=True):
+                st.metric(
+                    label=f"{'☀️' if info.is_daytime else '🌙'} {short_name(name)}",
+                    value=info.local_time.strftime(time_format),
+                    delta=delta,
+                    delta_color="off",
+                    help=f"{location['state'] or location['country']} · {info.timezone}",
+                )
+                st.caption(
+                    f"{info.local_time:%a, %b %d} · {info.local_time.tzname()} · {format_offset(info.utc_offset)}"
+                )
+                st.caption(f"{describe_period(info.local_time)}{' · ⭐ Reference' if name == reference else ''}")
+
+
+def render_table(rows: list[Row]) -> None:
+    df = pd.DataFrame(
+        {
+            "Location": short_name(name),
+            "Country/Region": ", ".join(filter(None, (location["state"], location["country"]))),
+            "Local Time": info.local_time.strftime(TIME_FORMAT),
+            "TZ Type": info.local_time.tzname(),
+            "Time Zone": info.timezone,
+            "Date": info.local_time.strftime(DATE_FORMAT),
+            "DST Active": info.is_dst,
+            "UTC Offset": format_offset(info.utc_offset),
+            "Standard Time": info.standard_time.strftime(TIME_FORMAT),
+        }
+        for name, location, info in rows
+    )
+    st.dataframe(df, hide_index=True, use_container_width=True)
+
+
+def render_times(selected: list[str], reference: str | None, planned_utc: dt.datetime | None) -> None:
+    rows = build_rows(selected, planned_utc or dt.datetime.now(dt.UTC))
+    render_cards(rows, reference, "%H:%M" if planned_utc else TIME_FORMAT)
+    with st.expander("📋 Full details"):
+        render_table(rows)
+
+
+def render_map(rows: list[Row]) -> None:
+    world_map = folium.Map(location=[20, 0], zoom_start=2, tiles="OpenStreetMap")
+
+    for name, location, info in rows:
+        popup = (
+            f"<b>{html.escape(name)}</b><br>"
+            f"Local time: {info.local_time.strftime(TIME_FORMAT)}<br>"
+            f"Date: {info.local_time.strftime(DATE_FORMAT)}<br>"
+            f"Time Zone: {info.timezone}<br>"
+            f"DST Active: {'Yes' if info.is_dst else 'No'}<br>"
+            f"UTC Offset: {format_offset(info.utc_offset)}<br>"
+            f"Standard Time: {info.standard_time.strftime(TIME_FORMAT)}"
+        )
         folium.Marker(
-            location=[location_data["latitude"], location_data["longitude"]],
-            popup=folium.Popup(popup_text, max_width=300),
-            tooltip=f"{location_name}: {time_info['local_time'].strftime('%H:%M')}",
-            icon=folium.Icon(color=marker_color, icon="clock", prefix="fa")
-        ).add_to(m)
+            location=[location["latitude"], location["longitude"]],
+            popup=folium.Popup(popup, max_width=300),
+            tooltip=f"{name}: {info.local_time.strftime('%H:%M')}",
+            icon=folium.Icon(color="blue" if info.is_daytime else "darkblue", icon="clock", prefix="fa"),
+        ).add_to(world_map)
 
-folium_static(m, width=1200)
+    st_folium(world_map, height=450, use_container_width=True, returned_objects=[])
 
-st.markdown("---")
-st.markdown("""
-**Note:** This dashboard displays time information based on the IANA Time Zone Database.
-Time policies may change, and this tool should be used as a reference only.
-""")
 
-# Shhht.. 208 lines of code... I can do better than this... 😅
+def main() -> None:
+    st.set_page_config(
+        page_title="Global Time Zone Dashboard",
+        page_icon="🌍",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+    st.title("🌍 Global Time Zone Dashboard")
+    st.caption("Compare local times around the world, with daylight saving time and regional policies built in.")
+
+    init_state()
+
+    st.sidebar.header("Settings")
+    with st.sidebar:
+        selected = st.multiselect("Locations", options=list(st.session_state.locations), key="selected_locations")
+        if st.session_state.get("reference") not in selected:
+            st.session_state.pop("reference", None)
+        reference = st.selectbox(
+            "Reference location",
+            options=selected,
+            format_func=short_name,
+            key="reference",
+            disabled=not selected,
+        )
+        reference_timezone = location_timezone(reference) if reference else None
+        planned_utc = render_planner(reference_timezone)
+    render_add_location()
+
+    if not selected:
+        st.info("Select one or more locations in the sidebar to get started.")
+        return
+
+    if planned_utc:
+        planned_local = planned_utc.astimezone(ZoneInfo(reference_timezone))
+        st.info(f"🗓️ Showing times for **{planned_local:%a, %b %d at %H:%M}** in **{short_name(reference)}**.")
+        render_times(selected, reference, planned_utc)
+    else:
+        st.fragment(run_every=1)(render_times)(selected, reference, None)
+
+    st.subheader("🗺️ Map")
+    render_map(build_rows(selected, planned_utc or dt.datetime.now(dt.UTC)))
+
+    st.caption(
+        "Time information is based on the IANA Time Zone Database. "
+        "Time policies may change, so use this tool as a reference only."
+    )
+
+
+if __name__ == "__main__":
+    main()
